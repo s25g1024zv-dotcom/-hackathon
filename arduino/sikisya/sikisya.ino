@@ -1,20 +1,27 @@
 #include <Arduino.h>
 
 // ================================================================
-// 指揮者 Arduino: ACK確認後にGO信号を送る版
+// 指揮者 Arduino: 輪唱GO + 演奏を止めにくいバーコードBPM変更版
 // ================================================================
-// 使い方:
-// 1台テスト: PLAYER_COUNT = 1
-// 4台本番  : PLAYER_COUNT = 4
+// 変更点:
+// - Enterを押したら、すぐ読むのではなく「読取予約」にする
+// - 拍信号を送った直後の余り時間でバーコードを短時間読み取る
+// - BPM変更後は次の拍から新しい間隔を使う
+// - バーコード平均化を軽量化し、演奏停止を減らす
 //
-// 流れ:
-// 1. 7,6,5,4,3,2,1,0 を送る
-// 2. 各拍ごとに演奏者ACKを確認する
-// 3. 全演奏者のACKが全部そろったらGO信号を送る
-// 4. 4拍待ってから演奏フェーズの拍信号を送り始める
+// バーコード:
+// 輪唱:
+// P0には演奏開始前にGOを送る。
+// P1/P2/P3には、演奏フェーズ中に8拍ずつ遅らせてGOを送る。
+// まだGOを送っていない演奏者には、通常の拍信号を送らない。
+//
+// バーコード:
+// 黒黒 -> BPM -10
+// 黒白 -> BPM -1
+// 白黒 -> BPM +1
+// 白白 -> BPM +10
 
-const int PLAYER_COUNT = 1; // 1台テストなら1、本番4台なら4に変更
-
+const int PLAYER_COUNT = 3; // 1台テストなら1、2台なら2、本番4台なら4に変更
 const int MAX_PLAYERS = 4;
 
 const int IR_TX_PINS[MAX_PLAYERS] = {
@@ -31,6 +38,9 @@ const int IR_ACK_PINS[MAX_PLAYERS] = {
   A2  // P3: 演奏者3 -> 指揮者 ACK
 };
 
+const int BARCODE_PIN_A = A1;
+const int BARCODE_PIN_B = A0;
+
 int BPM = 88;
 unsigned long beat_interval_ms = 60000UL / BPM;
 
@@ -41,23 +51,235 @@ const bool ACK_ACTIVE_LOW = true;
 
 const int COUNTIN_BEATS = 8;
 const int MAX_RETRY = 3;
-const int GO_CODE = 7; // GO待機状態で受け取った7を演奏開始合図として扱う
+const int GO_CODE = 7;
 
 const int SCORE_LEN = 32;
-const int STAGGER_BEATS = 4;
+const int STAGGER_BEATS = 8; // 「カエルの歌が 聞こえて」単位で8拍ずらす
 const int PERFORMANCE_BEATS = SCORE_LEN + (PLAYER_COUNT - 1) * STAGGER_BEATS;
 
-// バーコード機能は必要なときだけtrueにする
-const bool USE_BARCODE = true;
-const int BARCODE_PIN_A = A1;
-const int BARCODE_PIN_B = A0;
-int thresholdLowA = 0;
-int thresholdHighA = 0;
-int thresholdLowB = 0;
-bool barcodeTriggered = false;
+int blackA = 0;
+int blackB = 0;
+int whiteA = 0;
+int whiteB = 0;
+int thresholdA = 0;
+int thresholdB = 0;
+bool blackIsHighA = false;
+bool blackIsHighB = false;
+bool barcodeCalibrated = false;
+bool barcodeReadRequested = false;
 
 int currentBeat = 0;
 int performanceBeatCount = 0;
+unsigned long lastBeatStartMs = 0;
+unsigned long nextBeatAtMs = 0;
+bool playerStarted[MAX_PLAYERS] = {false, false, false, false};
+
+void clearSerialBuffer() {
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+}
+
+char waitSerialCommand() {
+  while (true) {
+    if (Serial.available() > 0) {
+      char c = Serial.read();
+      if (c == '\n' || c == '\r') {
+        continue;
+      }
+      return c;
+    }
+    delay(10);
+  }
+}
+
+int readAverageAnalogFast(int pin) {
+  long sum = 0;
+  const int samples = 5;
+
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delay(1);
+  }
+
+  return sum / samples;
+}
+
+int readAverageAnalogStable(int pin) {
+  long sum = 0;
+  const int samples = 20;
+
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delay(5);
+  }
+
+  return sum / samples;
+}
+
+void calibrateBarcodeTwoStep() {
+  Serial.println("=========================================");
+  Serial.println("バーコード用キャリブレーションを開始します。");
+  Serial.println("A側センサー: A1");
+  Serial.println("B側センサー: A0");
+  Serial.println("=========================================");
+
+  clearSerialBuffer();
+
+  Serial.println("1回目: 黒黒をセンサーに当ててください。");
+  Serial.println("準備できたら b を送信してください。");
+
+  while (true) {
+    char c = waitSerialCommand();
+    if (c == 'b' || c == 'B') {
+      blackA = readAverageAnalogStable(BARCODE_PIN_A);
+      blackB = readAverageAnalogStable(BARCODE_PIN_B);
+      break;
+    }
+    Serial.println("黒黒の測定は b を送信してください。");
+  }
+
+  Serial.print("黒黒 測定値 A1=");
+  Serial.print(blackA);
+  Serial.print(" A0=");
+  Serial.println(blackB);
+
+  clearSerialBuffer();
+
+  Serial.println("2回目: 白白をセンサーに当ててください。");
+  Serial.println("準備できたら w を送信してください。");
+
+  while (true) {
+    char c = waitSerialCommand();
+    if (c == 'w' || c == 'W') {
+      whiteA = readAverageAnalogStable(BARCODE_PIN_A);
+      whiteB = readAverageAnalogStable(BARCODE_PIN_B);
+      break;
+    }
+    Serial.println("白白の測定は w を送信してください。");
+  }
+
+  Serial.print("白白 測定値 A1=");
+  Serial.print(whiteA);
+  Serial.print(" A0=");
+  Serial.println(whiteB);
+
+  thresholdA = (blackA + whiteA) / 2;
+  thresholdB = (blackB + whiteB) / 2;
+  blackIsHighA = blackA > whiteA;
+  blackIsHighB = blackB > whiteB;
+  barcodeCalibrated = true;
+
+  Serial.println("キャリブレーション完了。");
+  Serial.print("A1しきい値=");
+  Serial.print(thresholdA);
+  Serial.print(" 黒判定=");
+  Serial.println(blackIsHighA ? "値が大きい側" : "値が小さい側");
+  Serial.print("A0しきい値=");
+  Serial.print(thresholdB);
+  Serial.print(" 黒判定=");
+  Serial.println(blackIsHighB ? "値が大きい側" : "値が小さい側");
+  Serial.println("演奏中は、バーコードを当ててEnterを押すとBPM変更を予約します。");
+  Serial.println("=========================================");
+  delay(1000);
+  clearSerialBuffer();
+}
+
+bool isBlackA(int raw) {
+  if (blackIsHighA) {
+    return raw > thresholdA;
+  }
+  return raw < thresholdA;
+}
+
+bool isBlackB(int raw) {
+  if (blackIsHighB) {
+    return raw > thresholdB;
+  }
+  return raw < thresholdB;
+}
+
+void readBarcodeOnceAndUpdateBPM() {
+  if (!barcodeCalibrated) {
+    Serial.println("バーコード未キャリブレーションです。BPM変更できません。");
+    return;
+  }
+
+  int rawA = readAverageAnalogFast(BARCODE_PIN_A);
+  int rawB = readAverageAnalogFast(BARCODE_PIN_B);
+
+  bool blackPatternA = isBlackA(rawA);
+  bool blackPatternB = isBlackB(rawB);
+
+  int bpmChange = 0;
+  String pattern = "";
+
+  if (blackPatternA && blackPatternB) {
+    pattern = "黒黒";
+    bpmChange = -10;
+  } else if (blackPatternA && !blackPatternB) {
+    pattern = "黒白";
+    bpmChange = -1;
+  } else if (!blackPatternA && blackPatternB) {
+    pattern = "白黒";
+    bpmChange = +1;
+  } else {
+    pattern = "白白";
+    bpmChange = +10;
+  }
+
+  BPM += bpmChange;
+  BPM = constrain(BPM, 40, 240);
+  beat_interval_ms = 60000UL / BPM;
+
+  // BPM変更は「次の拍」から効くよう、次回送信時刻を作り直す。
+  nextBeatAtMs = lastBeatStartMs + beat_interval_ms;
+  if ((long)(nextBeatAtMs - millis()) < 20) {
+    nextBeatAtMs = millis() + 20;
+  }
+
+  Serial.println("-----------------------------------------");
+  Serial.print("バーコード読取: ");
+  Serial.println(pattern);
+  Serial.print("raw A1=");
+  Serial.print(rawA);
+  Serial.print(" raw A0=");
+  Serial.println(rawB);
+  Serial.print("BPM変化: ");
+  if (bpmChange > 0) {
+    Serial.print("+");
+  }
+  Serial.println(bpmChange);
+  Serial.print("現在のBPM: ");
+  Serial.println(BPM);
+  Serial.println("次の拍から新しいBPMを反映します。");
+  Serial.println("-----------------------------------------");
+}
+
+void checkEnterForBarcodeRequest() {
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      barcodeReadRequested = true;
+      Serial.println("バーコード読取予約を受け付けました。");
+    }
+  }
+}
+
+void handleBarcodeIfThereIsTime() {
+  if (!barcodeReadRequested) {
+    return;
+  }
+
+  // 次拍まで少し余裕があるときだけ読む。拍送信を優先する。
+  unsigned long now = millis();
+  if ((long)(nextBeatAtMs - now) < 40) {
+    return;
+  }
+
+  barcodeReadRequested = false;
+  readBarcodeOnceAndUpdateBPM();
+}
 
 void sendIRPacket(int pin, int data) {
   digitalWrite(pin, HIGH);
@@ -134,7 +356,7 @@ int receiveAck(int ackPin) {
 bool sendBeatAndWaitAck(int playerIndex, int beat) {
   Serial.print("P");
   Serial.print(playerIndex);
-  Serial.print(" send: ");
+  Serial.print(" 送信: ");
   Serial.println(beat);
 
   sendIRPacket(IR_TX_PINS[playerIndex], beat);
@@ -144,16 +366,16 @@ bool sendBeatAndWaitAck(int playerIndex, int beat) {
   if (ack < 0) {
     Serial.print("P");
     Serial.print(playerIndex);
-    Serial.println(" ACK timeout");
+    Serial.println(" ACKタイムアウト");
     return false;
   }
 
   if (ack != beat) {
     Serial.print("P");
     Serial.print(playerIndex);
-    Serial.print(" ACK mismatch: got ");
+    Serial.print(" ACK不一致: 受信=");
     Serial.print(ack);
-    Serial.print(", expected ");
+    Serial.print(", 期待値=");
     Serial.println(beat);
     return false;
   }
@@ -169,7 +391,7 @@ bool runCountIn() {
   for (int beat = 7; beat >= 0; beat--) {
     unsigned long beatStart = millis();
 
-    Serial.print("CountIn beat: ");
+    Serial.print("カウントイン拍: ");
     Serial.println(beat);
 
     for (int i = 0; i < PLAYER_COUNT; i++) {
@@ -188,100 +410,70 @@ bool runCountIn() {
   return true;
 }
 
-void sendGoSignal() {
-  Serial.println("All ACK OK. Sending GO signal.");
+void sendGoToPlayer(int playerIndex) {
+  if (playerIndex < 0 || playerIndex >= PLAYER_COUNT) {
+    return;
+  }
 
-  // GOを少しだけ複数回送る。演奏者側はGO受信後しばらく無視時間を作るので誤演奏しない。
-  for (int repeat = 0; repeat < 3; repeat++) {
-    for (int i = 0; i < PLAYER_COUNT; i++) {
-      Serial.print("GO -> P");
-      Serial.println(i);
-      sendIRPacket(IR_TX_PINS[i], GO_CODE);
-      delay(25);
+  if (playerStarted[playerIndex]) {
+    return;
+  }
+
+  Serial.print("輪唱GO -> P");
+  Serial.print(playerIndex);
+  Serial.print(" / 遅れ拍数=");
+  Serial.println(playerIndex * STAGGER_BEATS);
+
+  sendIRPacket(IR_TX_PINS[playerIndex], GO_CODE);
+  playerStarted[playerIndex] = true;
+  delay(30);
+}
+
+void sendInitialGoSignal() {
+  Serial.println("全員のACK確認完了。P0へ最初のGO信号を送信します。");
+  sendGoToPlayer(0);
+}
+
+void updateRoundGoSignals() {
+  for (int i = 1; i < PLAYER_COUNT; i++) {
+    int startBeat = i * STAGGER_BEATS;
+
+    if (!playerStarted[i] && performanceBeatCount >= startBeat) {
+      sendGoToPlayer(i);
     }
-    delay(80);
   }
 }
 
-void calibrateBarcodeSensors() {
-  if (!USE_BARCODE) {
-    return;
-  }
+void sendPerformanceBeat() {
+  lastBeatStartMs = millis();
 
-  Serial.println("Barcode calibration start.");
-  Serial.println("Show white/black to sensors, then press Enter.");
+  updateRoundGoSignals();
 
-  int minA = 1023;
-  int maxA = 0;
-  int minB = 1023;
-  int maxB = 0;
-
-  while (Serial.available() > 0) {
-    Serial.read();
-  }
-
-  while (true) {
-    int valA = analogRead(BARCODE_PIN_A);
-    int valB = analogRead(BARCODE_PIN_B);
-
-    if (valA < minA) minA = valA;
-    if (valA > maxA) maxA = valA;
-    if (valB < minB) minB = valB;
-    if (valB > maxB) maxB = valB;
-
-    if (Serial.available() > 0) {
-      char c = Serial.read();
-      if (c == '\n' || c == '\r') {
-        break;
-      }
+  for (int i = 0; i < PLAYER_COUNT; i++) {
+    if (playerStarted[i]) {
+      sendIRPacket(IR_TX_PINS[i], currentBeat);
+      delay(20);
     }
   }
 
-  thresholdLowA = minA + (maxA - minA) * 0.3;
-  thresholdHighA = minA + (maxA - minA) * 0.7;
-  thresholdLowB = minB + (maxB - minB) * 0.4;
+  Serial.print("送信拍: ");
+  Serial.println(currentBeat + 1);
+  Serial.print("全体拍数: ");
+  Serial.println(performanceBeatCount);
 
-  Serial.println("Barcode calibration done.");
-}
+  currentBeat = (currentBeat + 1) % 8;
+  performanceBeatCount++;
 
-void readBarcodeAndUpdateBPM() {
-  if (!USE_BARCODE) {
-    return;
+  if (performanceBeatCount >= PERFORMANCE_BEATS) {
+    Serial.println("演奏が終了しました。");
+    while (true) {}
   }
 
-  int valA = analogRead(BARCODE_PIN_A);
-  int valB = analogRead(BARCODE_PIN_B);
+  nextBeatAtMs = lastBeatStartMs + beat_interval_ms;
 
-  if (valA < thresholdLowA) {
-    barcodeTriggered = false;
-    return;
-  }
-
-  if (barcodeTriggered) {
-    return;
-  }
-
-  bool isMinusMode = (valB > thresholdLowB);
-  int bpmChange = 0;
-
-  if (valA > thresholdHighA) {
-    bpmChange = 10;
-  } else if (valA > thresholdLowA) {
-    bpmChange = 1;
-  }
-
-  if (isMinusMode) {
-    bpmChange = -bpmChange;
-  }
-
-  if (bpmChange != 0) {
-    BPM += bpmChange;
-    BPM = constrain(BPM, 40, 240);
-    beat_interval_ms = 60000UL / BPM;
-
-    Serial.print("BPM changed: ");
-    Serial.println(BPM);
-    barcodeTriggered = true;
+  // 送信処理が長くなりすぎて次拍予定を過ぎた場合は、暴走を避ける。
+  if ((long)(nextBeatAtMs - millis()) < 0) {
+    nextBeatAtMs = millis() + 5;
   }
 }
 
@@ -297,20 +489,22 @@ void setup() {
   pinMode(BARCODE_PIN_A, INPUT);
   pinMode(BARCODE_PIN_B, INPUT);
 
-  Serial.println("CONDUCTOR GO VERSION START");
-  Serial.print("PLAYER_COUNT = ");
+  Serial.println("指揮者 Arduino 起動");
+  Serial.print("演奏者数 PLAYER_COUNT = ");
   Serial.println(PLAYER_COUNT);
-  Serial.println("P0: TX D2 / ACK A5");
-  Serial.println("P1: TX D3 / ACK A4");
-  Serial.println("P2: TX D4 / ACK A3");
-  Serial.println("P3: TX D5 / ACK A2");
+  Serial.println("P0: 送信D2 / ACK受信A5");
+  Serial.println("P1: 送信D3 / ACK受信A4");
+  Serial.println("P2: 送信D4 / ACK受信A3");
+  Serial.println("P3: 送信D5 / ACK受信A2");
+  Serial.print("初期BPM: ");
+  Serial.println(BPM);
 
-  calibrateBarcodeSensors();
+  calibrateBarcodeTwoStep();
 
   bool countinSuccess = false;
 
   for (int attempt = 1; attempt <= MAX_RETRY; attempt++) {
-    Serial.print("CountIn attempt ");
+    Serial.print("カウントイン試行 ");
     Serial.print(attempt);
     Serial.print(" / ");
     Serial.println(MAX_RETRY);
@@ -318,25 +512,25 @@ void setup() {
     countinSuccess = runCountIn();
 
     if (countinSuccess) {
-      Serial.println("CountIn OK.");
+      Serial.println("カウントイン成功。");
       break;
     }
 
-    Serial.println("CountIn FAILED. Retry.");
+    Serial.println("カウントイン失敗。再試行します。");
   }
 
   if (!countinSuccess) {
-    Serial.println("ERROR: CountIn failed 3 times. Halt.");
+    Serial.println("エラー: カウントインが3回失敗しました。停止します。");
     while (true) {}
   }
 
-  sendGoSignal();
+  sendInitialGoSignal();
 
-  Serial.println("Wait 4 beats before performance clock.");
+  Serial.println("4拍待機してからP0の演奏用拍信号を送信します。");
   for (int i = 0; i < 4; i++) {
     unsigned long beatStart = millis();
 
-    Serial.print("Wait beat: ");
+    Serial.print("待機拍: ");
     Serial.println(i + 1);
 
     unsigned long elapsed = millis() - beatStart;
@@ -345,33 +539,21 @@ void setup() {
     }
   }
 
-  Serial.println("Performance clock start.");
+  clearSerialBuffer();
+  nextBeatAtMs = millis();
+  Serial.println("演奏フェーズ開始。Enterを押すとバーコード読取を予約します。");
 }
 
 void loop() {
-  unsigned long startTime = millis();
+  checkEnterForBarcodeRequest();
 
-  readBarcodeAndUpdateBPM();
+  unsigned long now = millis();
 
-  for (int i = 0; i < PLAYER_COUNT; i++) {
-    sendIRPacket(IR_TX_PINS[i], currentBeat);
-    delay(20);
+  if ((long)(now - nextBeatAtMs) >= 0) {
+    sendPerformanceBeat();
   }
 
-  Serial.print("送信拍: ");
-  Serial.println(currentBeat + 1);
+  handleBarcodeIfThereIsTime();
 
-  currentBeat = (currentBeat + 1) % 8;
-  performanceBeatCount++;
-
-  if (performanceBeatCount >= PERFORMANCE_BEATS) {
-    Serial.println("演奏が終了しました。");
-    while (true) {}
-  }
-
-  unsigned long elapsed = millis() - startTime;
-  if (elapsed < beat_interval_ms) {
-    delay(beat_interval_ms - elapsed);
-  }
+  delay(1);
 }
-
