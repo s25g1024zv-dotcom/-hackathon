@@ -1,7 +1,7 @@
 #include <Arduino.h>
 
 // ================================================================
-// 指揮者 Arduino: 輪唱GO + 演奏を止めにくいバーコードBPM変更版
+// 指揮者 Arduino: P0-P2輪唱 + P3ドラム常時送信 + バーコードBPM変更版
 // ================================================================
 // 変更点:
 // - Enterを押したら、すぐ読むのではなく「読取予約」にする
@@ -12,8 +12,9 @@
 // バーコード:
 // 輪唱:
 // P0には演奏開始前にGOを送る。
-// P1/P2/P3には、演奏フェーズ中に8拍ずつ遅らせてGOを送る。
-// まだGOを送っていない演奏者には、通常の拍信号を送らない。
+// P1/P2には、演奏フェーズ中に8拍ずつ遅らせてGOを送る。
+// P3はドラム担当なので、P0と同時にGOを送り、演奏中ずっと拍信号を送る。
+// まだGOを送っていないP1/P2には、通常の拍信号を送らない。
 //
 // バーコード:
 // 黒黒 -> BPM -10
@@ -21,7 +22,7 @@
 // 白黒 -> BPM +1
 // 白白 -> BPM +10
 
-const int PLAYER_COUNT = 3; // 1台テストなら1、2台なら2、本番4台なら4に変更
+const int PLAYER_COUNT = 3; // P0-P2: 輪唱、P3: ドラム
 const int MAX_PLAYERS = 4;
 
 const int IR_TX_PINS[MAX_PLAYERS] = {
@@ -55,7 +56,9 @@ const int GO_CODE = 7;
 
 const int SCORE_LEN = 32;
 const int STAGGER_BEATS = 8; // 「カエルの歌が 聞こえて」単位で8拍ずらす
-const int PERFORMANCE_BEATS = SCORE_LEN + (PLAYER_COUNT - 1) * STAGGER_BEATS;
+const int MELODY_PLAYER_COUNT = 3;
+const int DRUM_PLAYER = 3;
+const int PERFORMANCE_BEATS = SCORE_LEN + (MELODY_PLAYER_COUNT - 1) * STAGGER_BEATS;
 
 int blackA = 0;
 int blackB = 0;
@@ -419,10 +422,14 @@ void sendGoToPlayer(int playerIndex) {
     return;
   }
 
-  Serial.print("輪唱GO -> P");
-  Serial.print(playerIndex);
-  Serial.print(" / 遅れ拍数=");
-  Serial.println(playerIndex * STAGGER_BEATS);
+  if (playerIndex == DRUM_PLAYER) {
+    Serial.println("ドラムGO -> P3 / P0と同時開始");
+  } else {
+    Serial.print("輪唱GO -> P");
+    Serial.print(playerIndex);
+    Serial.print(" / 遅れ拍数=");
+    Serial.println(playerIndex * STAGGER_BEATS);
+  }
 
   sendIRPacket(IR_TX_PINS[playerIndex], GO_CODE);
   playerStarted[playerIndex] = true;
@@ -430,12 +437,13 @@ void sendGoToPlayer(int playerIndex) {
 }
 
 void sendInitialGoSignal() {
-  Serial.println("全員のACK確認完了。P0へ最初のGO信号を送信します。");
+  Serial.println("全員のACK確認完了。P0とP3(ドラム)へ最初のGO信号を送信します。");
   sendGoToPlayer(0);
+  sendGoToPlayer(DRUM_PLAYER);
 }
 
 void updateRoundGoSignals() {
-  for (int i = 1; i < PLAYER_COUNT; i++) {
+  for (int i = 1; i < MELODY_PLAYER_COUNT; i++) {
     int startBeat = i * STAGGER_BEATS;
 
     if (!playerStarted[i] && performanceBeatCount >= startBeat) {
@@ -449,11 +457,17 @@ void sendPerformanceBeat() {
 
   updateRoundGoSignals();
 
-  for (int i = 0; i < PLAYER_COUNT; i++) {
+  for (int i = 0; i < MELODY_PLAYER_COUNT; i++) {
     if (playerStarted[i]) {
       sendIRPacket(IR_TX_PINS[i], currentBeat);
       delay(20);
     }
+  }
+
+  // P3はドラム担当なので、輪唱の遅れとは関係なく毎拍送り続ける。
+  if (playerStarted[DRUM_PLAYER]) {
+    sendIRPacket(IR_TX_PINS[DRUM_PLAYER], currentBeat);
+    delay(20);
   }
 
   Serial.print("送信拍: ");
@@ -526,7 +540,7 @@ void setup() {
 
   sendInitialGoSignal();
 
-  Serial.println("4拍待機してからP0の演奏用拍信号を送信します。");
+  Serial.println("4拍待機してからP0とP3(ドラム)の演奏用拍信号を送信します。");
   for (int i = 0; i < 4; i++) {
     unsigned long beatStart = millis();
 
