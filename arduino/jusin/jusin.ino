@@ -1,224 +1,355 @@
 #include <Arduino.h>
+#include "WiFiS3.h"
+#include <WiFiUdp.h>
 
-// ── ピン設定 ──────────────────────────────────────────────────────
+// ================================================================
+// 演奏者 Arduino: 輪唱GO信号を待ってから演奏する版
+// ================================================================
+// 流れ:
+// 1. カウントイン 7,6,5,4,3,2,1,0 を受信する
+// 2. 各拍を受け取るたびにACKを返す
+// 3. カウントイン完了後も、まだ演奏しない
+// 4. 指揮者からGO信号を受け取る
+// 5. GO受信後、指揮者の演奏拍信号を受け取ったタイミングでNOTEを出す
+//
+// 輪唱は指揮者側がP0/P1/P2/P3へGOをずらして送ることで作る。
+// そのため、演奏者側は全員同じコードでよい。
 
-// 修正：今は1対1通信なので演奏者数を1にする
-const int PLAYER_COUNT = 1;
+//WiFi通信用
+char ssid[] = "HackathonCubeNet"; 
+WiFiUDP Udp;
+IPAddress remoteIP(192, 168, 4, 1); //Arduinoごとに変える
+unsigned int remotePort = 8888; 
+//Arduino識別用
+int myID = 1; //楽器
+int myCount = 0; //信号の数
+//
 
-// 修正：1台分だけ使う
-const int IR_TX_PINS[PLAYER_COUNT] = {3};   // 指揮者 → 演奏者 送信LED
+const int IR_RX_PIN = A2;
+const int IR_TX_PIN = 3;
 
-// 修正：1台分だけ使う
-// 修正：A3にACK受光モジュールをつなぐ前提
-const int IR_ACK_PINS[PLAYER_COUNT] = {A3};  // 演奏者 → 指揮者 ACK受信
-
-// ── BPM設定 ───────────────────────────────────────────────────────
-const int BPM = 88;
-const unsigned long BEAT_INTERVAL_MS = 60000UL / BPM;
-
-// ── カウントイン設定 ──────────────────────────────────────────────
-const int COUNTIN_BEATS   = 8;
-const int MAX_RETRY       = 3;
-const int ACK_TIMEOUT_MS  = 300; // 修正：100msだと短いので少し長めにする
-
-// ── 送受信共通設定 ────────────────────────────────────────────────
-// 修正：10msだとLEDの立ち下がりがビット幅に間に合わず、演奏者ACKの誤読(6→7など)が出るため20msに拡大。
-//       ※jusin側のBIT_TIMEと必ず同じ値にすること。
 const int BIT_TIME = 20;
-const int ACK_THRESHOLD = 300;      // 修正：A3のON/OFF判定しきい値（実測で調整）
-const bool ACK_ACTIVE_LOW = true;   // 修正：光ったときに値が下がる回路ならtrue
+const int IR_THRESHOLD = 300;
+const bool IR_ACTIVE_LOW = true;
 
-// ── 演奏フェーズ管理 ──────────────────────────────────────────────
+const int COUNTIN_BEATS = 8;
+const int COUNTIN_SEQ[COUNTIN_BEATS] = {7, 6, 5, 4, 3, 2, 1, 0};
+const int GO_CODE = 7;
+
+#define REST -1
+#define NO_BACK -2
+
+const int SCORE_LEN = 32;
+
+const int BEAT_NOTE[SCORE_LEN] = {
+  0, 1, 2, 3, 2, 1, 0, REST,
+  2, 3, 4, 5, 4, 3, 2, REST,
+  0, REST, 0, REST,
+  0, REST, 0, REST,
+  0, 1, 2, 3,
+  2, 1, 0, REST
+};
+
+const int BEAT_BACK[SCORE_LEN] = {
+  NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK,
+  NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK,
+  NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK, NO_BACK,
+  0, 1, 2, 3,
+  NO_BACK, NO_BACK, NO_BACK, NO_BACK
+};
+
+enum Mode {
+  MODE_COUNTIN,
+  MODE_WAIT_GO,
+  MODE_PERFORMANCE
+};
+
+Mode mode = MODE_COUNTIN;
+
+volatile bool isTransmitting = false;
+
+int countinReceived = 0;
+int scoreIndex = 0;
 int currentBeat = 0;
 
-// 修正：曲の総拍数（jusin側の楽譜 SCORE_LEN=32 と一致させる）。
-//       この拍数を送り終えたら演奏を停止し、jusinと同時に終わるようにする。
-const int PERFORMANCE_BEATS = 32;
-int performanceBeatCount = 0;
+unsigned long lastClockMs = 0;
+unsigned long beatIntervalMs = 60000UL / 88;
+unsigned long ignoreUntilMs = 0;
 
-void setup() {
-  Serial.begin(9600);
+bool halfBeatPending = false;
+int pendingBackNote = NO_BACK;
 
-  // 修正：4ではなくPLAYER_COUNT回だけ回す
-  for (int i = 0; i < PLAYER_COUNT; i++) {
-    pinMode(IR_TX_PINS[i], OUTPUT);
-    digitalWrite(IR_TX_PINS[i], LOW);
-
-    pinMode(IR_ACK_PINS[i], INPUT);
+bool isIRDetected() {
+  if (isTransmitting) {
+    return false;
   }
 
-  Serial.println("Conductor Initialized. BPM: " + String(BPM));
+  int raw = analogRead(IR_RX_PIN);
 
-  bool countinSuccess = false;
+  if (IR_ACTIVE_LOW) {
+    return raw < IR_THRESHOLD;
+  }
 
-  for (int attempt = 1; attempt <= MAX_RETRY; attempt++) {
-    Serial.print("CountIn attempt ");
-    Serial.print(attempt);
-    Serial.print(" / ");
-    Serial.println(MAX_RETRY);
+  return raw > IR_THRESHOLD;
+}
 
-    countinSuccess = runCountIn();
+void waitIREnd() {
+  unsigned long start = millis();
 
-    if (countinSuccess) {
-      Serial.println("CountIn OK. Waiting 4 beats before performance...");
-      // カウントイン成功後、4拍(1小節)開けてから演奏開始
-      for (int i = 0; i < 4; i++) {
-        unsigned long beatStart = millis();
-        Serial.print("Wait beat: ");
-        Serial.println(i + 1);
-        unsigned long elapsed = millis() - beatStart;
-        if (elapsed < BEAT_INTERVAL_MS) {
-          delay(BEAT_INTERVAL_MS - elapsed);
-        }
-      }
-      Serial.println("Starting performance.");
+  while (isIRDetected()) {
+    delay(1);
+    if (millis() - start > 250) {
       break;
-    } else {
-      Serial.println("CountIn FAILED. Retrying...");
     }
-  }
-
-  if (!countinSuccess) {
-    Serial.println("ERROR: CountIn failed 3 times. Halting.");
-    while (true) {}
   }
 }
 
-// ── 3bitパケット送信 ──────────────────────────────────────────────
-void sendIRPacket(int pin, int data) {
-  digitalWrite(pin, HIGH);
+int receiveIRPacket() {
+  int decodedBeat = 0;
+
+  delay(BIT_TIME + (BIT_TIME / 2) - 2);
+
+  for (int i = 2; i >= 0; i--) {
+    int high = 0;
+
+    for (int s = 0; s < 3; s++) {
+      if (isIRDetected()) {
+        high++;
+      }
+      if (s < 2) {
+        delay(2);
+      }
+    }
+
+    int bitVal = (high >= 2) ? 1 : 0;
+    decodedBeat |= (bitVal << i);
+
+    delay(BIT_TIME - 4);
+  }
+
+  return decodedBeat;
+}
+
+void sendAckPacket(int data) {
+  isTransmitting = true;
+
+  digitalWrite(IR_TX_PIN, HIGH);
   delay(BIT_TIME);
 
   for (int i = 2; i >= 0; i--) {
     int bitVal = (data >> i) & 0x01;
-    digitalWrite(pin, bitVal);
+    digitalWrite(IR_TX_PIN, bitVal ? HIGH : LOW);
     delay(BIT_TIME);
   }
 
-  digitalWrite(pin, LOW);
+  digitalWrite(IR_TX_PIN, LOW);
+  delay(BIT_TIME);
+
+  unsigned long recoverStart = millis();
+  while (true) {
+    int raw = analogRead(IR_RX_PIN);
+    bool stillActive = IR_ACTIVE_LOW ? (raw < IR_THRESHOLD) : (raw > IR_THRESHOLD);
+
+    if (!stillActive) {
+      break;
+    }
+
+    if (millis() - recoverStart > 300) {
+      break;
+    }
+  }
+
+  delay(10);
+  isTransmitting = false;
 }
 
-// ── アナログACK判定 ─────────────────────────────────────────────
-bool isAckDetected(int ackPin) {
-  int raw = analogRead(ackPin);
+void resetCountInState() {
+  countinReceived = 0;
+}
 
-  if (ACK_ACTIVE_LOW) {
-    return raw < ACK_THRESHOLD;
+void printNoteForScore(int score) {
+  int note = BEAT_NOTE[score];
+  int back = BEAT_BACK[score];
+
+  if (note != REST) {
+    Serial.print("NOTE,");
+    Serial.println(note);
   } else {
-    return raw > ACK_THRESHOLD;
+    // ★【修正】休符(REST)のときは、残っている裏拍タイマーを完全にリセットして消す！
+    Serial.println("REST");
+    halfBeatPending = false; 
+    pendingBackNote = NO_BACK;
+  }
+
+  // もし伴奏（裏拍）のデータがあるならタイマーをセットする
+  if (back != NO_BACK) {
+    halfBeatPending = true;
+    pendingBackNote = back;
+  } else {
+    // 伴奏がない拍ならタイマーを消す
+    halfBeatPending = false;
+    pendingBackNote = NO_BACK;
   }
 }
 
-// ── Ack受信 ─────────────────────────────────────────────
-// 修正：A3をanalogRead()で読み，ACKを受け取れたか確認する
-// 戻り値：何か受信できたら0以上，タイムアウトなら-1
-int receiveAck(int ackPin) {
-  unsigned long start = millis();
+void runCountIn() {
+  Serial.println("CountIn wait.");
+  resetCountInState();
 
-  while (!isAckDetected(ackPin)) {
-    if (millis() - start > ACK_TIMEOUT_MS) return -1;
-  }
+  while (countinReceived < COUNTIN_BEATS) {
+    waitIREnd();
 
-  // スタートビット検出後、1.5ビット分待って最初のデータビット中央へ移動
-  // （-2msしてサンプリング群がビット中央に来るよう微調整）
-  delay(BIT_TIME + (BIT_TIME / 2) - 2);
-
-  int decoded = 0;
-
-  for (int i = 2; i >= 0; i--) {
-    // 修正：ビット中央付近で3回サンプリングして多数決を取る。
-    //       立ち下がりエッジやノイズで1点が滑っても正しく読めるようにする。
-    int high = 0;
-    for (int s = 0; s < 3; s++) {
-      if (isAckDetected(ackPin)) high++;
-      if (s < 2) delay(2);
+    while (!isIRDetected()) {
+      delay(1);
     }
-    int bitVal = (high >= 2) ? 1 : 0;
-    decoded |= (bitVal << i);
-    delay(BIT_TIME - 4); // サンプリングで消費した4msを差し引いて次ビット中央へ
+
+    int received = receiveIRPacket();
+    int expected = COUNTIN_SEQ[countinReceived];
+
+    if (received != expected) {
+      Serial.print("CountIn mismatch: got ");
+      Serial.print(received);
+      Serial.print(", expected ");
+      Serial.println(expected);
+
+      resetCountInState();
+      waitIREnd();
+      delay(30);
+      continue;
+    }
+
+    Serial.print("CountIn recv: ");
+    Serial.print(received);
+    Serial.println(" -> ACK sent");
+
+    sendAckPacket(received);
+
+    countinReceived++;
+
+    waitIREnd();
+    delay(30);
   }
 
-  return decoded;
+  mode = MODE_WAIT_GO;
+  Serial.println("CountIn done. Waiting GO signal.");
 }
 
-// ── カウントイン1回分の実行 ──────────────────────────────────────
-bool runCountIn() {
-  for (int beat = 7; beat >= 0; beat--) {
-    unsigned long beatStart = millis();
+void waitForGoSignal() {
+  while (mode == MODE_WAIT_GO) {
+    waitIREnd();
 
-    Serial.print("CountIn send: ");
-    Serial.println(beat);
-
-    // 修正：4ではなくPLAYER_COUNT回だけ送信
-    for (int i = 0; i < PLAYER_COUNT; i++) {
-      sendIRPacket(IR_TX_PINS[i], beat);
+    while (!isIRDetected()) {
+      delay(1);
     }
 
-    // 修正：4ではなくPLAYER_COUNT回だけACK確認
-    for (int i = 0; i < PLAYER_COUNT; i++) {
-      int ack = receiveAck(IR_ACK_PINS[i]);
+    int received = receiveIRPacket();
 
-      // 修正：
-      // 演奏者側は受信したbeatをそのままエコー返送する設計なので，
-      // ACKが届いたか(ack < 0)だけでなく，値が一致するか(ack != beat)も照合する。
-      // これでハンドシェイクが本来の意味を持ち，演奏者側のデコード成功を確認できる。
-      if (ack < 0) {
-        Serial.print("  Performer ");
-        Serial.print(i);
-        Serial.println(" Ack FAILED (timeout)");
-        return false;
-      }
-
-      if (ack != beat) {
-        Serial.print("  Performer ");
-        Serial.print(i);
-        Serial.print(" Ack MISMATCH: got ");
-        Serial.print(ack);
-        Serial.print(", expected ");
-        Serial.println(beat);
-        return false;
-      }
-
-      Serial.print("  Performer ");
-      Serial.print(i);
-      Serial.print(" Ack OK, raw ack = ");
-      Serial.println(ack);
+    if (received == GO_CODE) {
+      Serial.println("GO received. Waiting performance clock.");
+      mode = MODE_PERFORMANCE;
+      scoreIndex = 0;
+      currentBeat = 0;
+      lastClockMs = 0;
+      ignoreUntilMs = millis() + 20; // 輪唱GO直後の余韻だけ短く無視する
+      waitIREnd();
+      return;
     }
 
-    unsigned long elapsed = millis() - beatStart;
-
-    if (elapsed < BEAT_INTERVAL_MS) {
-      delay(BEAT_INTERVAL_MS - elapsed);
-    }
+    Serial.print("Waiting GO, ignored: ");
+    Serial.println(received);
+    waitIREnd();
+    delay(30);
   }
-
-  return true;
 }
 
-// ── 演奏フェーズ ──────────────────────────────────────────────────
-void loop() {
-  unsigned long startTime = millis();
+void handlePerformanceClock(int beat) {
+  unsigned long now = millis();
 
-  // 修正：4ではなくPLAYER_COUNT回だけ送信
-  for (int i = 0; i < PLAYER_COUNT; i++) {
-    sendIRPacket(IR_TX_PINS[i], currentBeat);
+  if (lastClockMs > 0) {
+    unsigned long interval = now - lastClockMs;
+    if (interval > 200 && interval < 2000) {
+      beatIntervalMs = interval;
+    }
   }
 
-  Serial.print("Sent Beat: ");
-  Serial.println(currentBeat + 1);
+  lastClockMs = now;
+  currentBeat = beat;
 
-  currentBeat = (currentBeat + 1) % 8;
+  Serial.print("Beat received: ");
+  Serial.println(beat + 1);
 
-  // 修正：曲の総拍数を送り終えたら演奏を停止する（jusinと同時に終了）
-  performanceBeatCount++;
-  if (performanceBeatCount >= PERFORMANCE_BEATS) {
-    Serial.println("Performance finished.");
+  // ▼▼▼ 【合流】指揮者からの拍（進捗）をWi-Fiで送信！ ▼▼▼
+  uint8_t packetData[2];
+  packetData[0] = (uint8_t)myID;
+  packetData[1] = (uint8_t)scoreIndex; // 今全体（32拍）の何拍目か(0〜31)を送ると、受信側でLEDの計算が超楽になります！
+
+  Udp.beginPacket(remoteIP, remotePort);
+  Udp.write(packetData, 2); 
+  Udp.endPacket();
+  // ▲▲▲ ▲▲▲ ▲▲▲ ▲▲▲ ▲▲▲ ▲▲▲ ▲▲▲ ▲▲▲
+
+  if (scoreIndex < SCORE_LEN) {
+    printNoteForScore(scoreIndex);
+    scoreIndex++;
+  }
+
+  if (scoreIndex >= SCORE_LEN) {
+    Serial.println("演奏が終了しました。");
     while (true) {}
   }
+}
 
-  unsigned long elapsed = millis() - startTime;
+void setup() {
+  Serial.begin(9600); // 親機（キューブ）とシリアル速度を合わせるとデバッグしやすいです
 
-  if (elapsed < BEAT_INTERVAL_MS) {
-    delay(BEAT_INTERVAL_MS - elapsed);
+  Serial.println("LEDキューブの電波に接続中...");
+  while (WiFi.begin(ssid) != WL_CONNECTED) { delay(500); }
+  Serial.println("接続成功！");
+
+  delay(2000);
+  Udp.begin(remotePort); // 自分のポート番号
+
+  pinMode(IR_RX_PIN, INPUT);
+  pinMode(IR_TX_PIN, OUTPUT);
+  digitalWrite(IR_TX_PIN, LOW);
+
+  Serial.println("PERFORMER GO VERSION START");
+  Serial.println("IR_RX_PIN = A2");
+  Serial.println("IR_TX_PIN = D3");
+
+  runCountIn();
+  waitForGoSignal();
+}
+
+void loop() {
+  if (mode != MODE_PERFORMANCE) {
+    return;
   }
+
+  unsigned long now = millis();
+
+  if (halfBeatPending && lastClockMs > 0 && (now - lastClockMs >= beatIntervalMs / 2)) {
+    Serial.print("NOTE,");
+    Serial.println(pendingBackNote);
+    halfBeatPending = false;
+  }
+
+  if (millis() < ignoreUntilMs) {
+    delay(1);
+    return;
+  }
+
+  if (!isIRDetected()) {
+    delay(1);
+    return;
+  }
+
+  int beat = receiveIRPacket();
+
+  if (beat >= 0 && beat < 8) {
+    handlePerformanceClock(beat);
+  }
+
+  //waitIREnd();
+  delay(10);
 }
